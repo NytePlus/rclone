@@ -898,6 +898,7 @@ func (h Handle) Read(p []byte) (int, error) {
 }
 
 // Close rejects interrupted PUT and COPY input before allowing VFS publication.
+// The PUT cancellation callback remains active until the upload finishes.
 func (h Handle) Close() (err error) {
 	if h.stopCancel != nil {
 		defer func() {
