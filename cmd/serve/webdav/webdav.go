@@ -4,7 +4,9 @@ package webdav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -25,6 +27,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/flags"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
 	libhttp "github.com/rclone/rclone/lib/http"
 	"github.com/rclone/rclone/lib/http/serve"
@@ -393,12 +396,58 @@ func (w *WebDAV) auth(r *http.Request, user, pass string) (value any, err error)
 
 type webdavRW struct {
 	http.ResponseWriter
-	status int
+	status             int
+	put                bool
+	readResult         *webdavRequestResult
+	replaceBody        bool
+	replacementWritten bool
+	delayRead          bool
+	readPending        bool
 }
 
 func (rw *webdavRW) WriteHeader(statusCode int) {
+	if statusCode == http.StatusNotFound && rw.readResult != nil {
+		mapped := readMetadataStatus(rw.readResult.err)
+		if mapped != statusCode {
+			statusCode = mapped
+			rw.replaceBody = true
+			rw.Header().Del("Content-Length")
+		}
+	}
 	rw.status = statusCode
-	rw.ResponseWriter.WriteHeader(statusCode)
+	if rw.delayRead && statusCode >= 200 && statusCode < 300 {
+		rw.readPending = true
+		return
+	}
+	rw.readPending = false
+	if !rw.pendingPutError() {
+		rw.ResponseWriter.WriteHeader(statusCode)
+	}
+}
+
+func (rw *webdavRW) Write(p []byte) (int, error) {
+	if rw.readPending {
+		rw.readPending = false
+		rw.ResponseWriter.WriteHeader(rw.status)
+	}
+	if rw.replaceBody {
+		if !rw.replacementWritten {
+			rw.replacementWritten = true
+			if _, err := io.WriteString(rw.ResponseWriter, http.StatusText(rw.status)); err != nil {
+				return 0, err
+			}
+		}
+		return len(p), nil
+	}
+	if rw.pendingPutError() {
+		return len(p), nil
+	}
+	return rw.ResponseWriter.Write(p)
+}
+
+// x/net/webdav logs the cause after writing its generic 405 response.
+func (rw *webdavRW) pendingPutError() bool {
+	return rw.put && rw.status == http.StatusMethodNotAllowed
 }
 
 func (rw *webdavRW) isSuccessfull() bool {
@@ -437,7 +486,77 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 	}
 }
 
+type webdavRequestResultKey struct{}
+
+type webdavRequestResult struct {
+	method  string
+	input   *putBody
+	err     error
+	readMu  sync.Mutex
+	readErr error
+}
+
+var errPutLength = errors.New("invalid or inconsistent upload length")
+
+// WebDAVFS can terminate a cancelled sequential write with a valid chunked
+// EOF. Its expected length describes the whole file, not the HTTP framing.
+func putExpectedLength(r *http.Request) (int64, error) {
+	values := r.Header.Values("X-Expected-Entity-Length")
+	if len(values) == 0 {
+		return r.ContentLength, nil
+	}
+	if len(values) != 1 {
+		return 0, errPutLength
+	}
+	n, err := strconv.ParseUint(values[0], 10, 63)
+	if err != nil || (r.ContentLength >= 0 && int64(n) != r.ContentLength) {
+		return 0, errPutLength
+	}
+	return int64(n), nil
+}
+
+// putBody tracks source completion separately from the VFS upload stream.
+// x/net/webdav closes destinations even after PUT or COPY input failed.
+type putBody struct {
+	io.ReadCloser
+	expected, received int64
+	complete           bool
+	err                error
+}
+
+func (b *putBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.received += int64(n)
+	if b.expected >= 0 {
+		if b.received > b.expected {
+			n, err = 0, errPutLength
+		} else if err == io.EOF && b.received < b.expected {
+			err = errPutLength
+		}
+	}
+	if err == io.EOF {
+		b.complete = true
+	} else if err != nil {
+		b.err = err
+	}
+	return n, err
+}
+
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.Method == "PROPFIND" {
+		r = r.WithContext(context.WithValue(r.Context(), propfindNodesKey{}, &propfindNodes{nodes: make(map[string]vfs.Node)}))
+	}
+	requestResult := &webdavRequestResult{method: r.Method}
+	r = r.WithContext(context.WithValue(r.Context(), webdavRequestResultKey{}, requestResult))
+	if r.Method == "PUT" {
+		expected, err := putExpectedLength(r)
+		if err != nil {
+			http.Error(rw, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
+		requestResult.input = &putBody{ReadCloser: r.Body, expected: expected}
+		r.Body = requestResult.input
+	}
 	urlPath := r.URL.Path
 	err := checkPath(urlPath)
 	// COPY and MOVE also take a path from the Destination header.
@@ -449,7 +568,12 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		var u *url.URL
 		u, err = url.Parse(r.Header.Get("Destination"))
 		if err == nil {
-			err = checkPath(strings.TrimPrefix(u.Path, w.opt.HTTP.BaseURL))
+			dst := strings.TrimPrefix(u.Path, w.opt.HTTP.BaseURL)
+			err = checkPath(dst)
+			if err == nil && w.overlappingTrees(r.Context(), urlPath, dst) {
+				http.Error(rw, "Overlapping source and destination", http.StatusForbidden)
+				return
+			}
 		}
 	}
 	if err != nil {
@@ -472,12 +596,46 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// Add URL Prefix back to path since webdavhandler needs to
 	// return absolute references.
 	r.URL.Path = w.opt.HTTP.BaseURL + r.URL.Path
-	wrw := &webdavRW{ResponseWriter: rw}
+	wrw := &webdavRW{ResponseWriter: rw, put: r.Method == "PUT"}
+	if r.Method == "GET" || r.Method == "HEAD" {
+		wrw.readResult = requestResult
+	}
+	wrw.delayRead = r.Method == "GET"
 	w.handler(r).ServeHTTP(wrw, r)
+	wrw.finishRead()
+	if wrw.pendingPutError() {
+		wrw.status = putCloseErrorStatus(requestResult.err)
+		rw.Header().Del("Content-Length")
+		rw.WriteHeader(wrw.status)
+		_, _ = io.WriteString(rw, http.StatusText(wrw.status))
+	}
 
 	if wrw.isSuccessfull() {
 		w.postprocess(r, remote)
 	}
+}
+
+// x/net/webdav maps every PUT destination Close error to 405. Preserve a
+// backend's sanitized HTTP status when it provides one, while keeping 405 for
+// opaque errors.
+func putCloseErrorStatus(err error) int {
+	if errors.Is(err, errPutLength) {
+		return http.StatusBadRequest
+	}
+	if errors.Is(err, os.ErrExist) {
+		return http.StatusConflict
+	}
+	return backendHTTPStatus(err, http.StatusMethodNotAllowed)
+}
+
+func backendHTTPStatus(err error, fallback int) int {
+	var statusError interface{ HTTPStatus() int }
+	if errors.As(err, &statusError) {
+		if status := statusError.HTTPStatus(); status >= 400 && status <= 599 {
+			return status
+		}
+	}
+	return fallback
 }
 
 // serveDir serves a directory index at dirRemote
@@ -571,6 +729,9 @@ func (w *WebDAV) Shutdown() error {
 
 // logRequest is called by the webdav module on every request
 func (w *WebDAV) logRequest(r *http.Request, err error) {
+	if result, ok := r.Context().Value(webdavRequestResultKey{}).(*webdavRequestResult); ok {
+		result.err = err
+	}
 	fs.Infof(r.URL.Path, "%s from %s", r.Method, r.RemoteAddr)
 }
 
@@ -603,16 +764,63 @@ func (w *WebDAV) Mkdir(ctx context.Context, name string, perm os.FileMode) (err 
 
 // OpenFile opens a file or a directory
 func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.FileMode) (file webdav.File, err error) {
+	result, _ := ctx.Value(webdavRequestResultKey{}).(*webdavRequestResult)
+	defer func() {
+		if result != nil && err != nil {
+			result.err = err
+		}
+	}()
 	// defer log.Trace(name, "flags=%v, perm=%v", flags, perm)("err = %v", &err)
 	VFS, err := w.getVFS(ctx)
 	if err != nil {
 		return nil, err
 	}
-	f, err := VFS.OpenFile(name, flags, perm)
+	var f vfs.Handle
+	if node := propfindNode(ctx, name); node != nil && flags == os.O_RDONLY {
+		f, err = node.Open(flags)
+	} else {
+		f, err = VFS.OpenFile(name, flags, perm)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return Handle{Handle: f, w: w, ctx: ctx}, nil
+	rememberPropfindNode(ctx, name, f.Node())
+	h := Handle{Handle: f, w: w, ctx: ctx}
+	if result == nil {
+		return h, nil
+	}
+	if result.method == "COPY" && flags&(os.O_WRONLY|os.O_RDWR) == 0 {
+		// x/net/webdav opens each source before its destination.
+		if !f.Node().IsDir() {
+			result.input = &putBody{ReadCloser: f, expected: f.Node().Size()}
+			h.copyReader = result.input
+		}
+		return h, nil
+	}
+	h.input = result.input
+	if stream, ok := f.(*vfs.WriteFileHandle); ok && result.method == "PUT" && h.input != nil {
+		stream.SetUploadSizeHint(h.input.expected)
+		// Cancellation may arrive after EOF while the backend is uploading.
+		h.stopCancel = context.AfterFunc(ctx, func() {
+			_ = stream.CloseWithError(ctx.Err())
+		})
+	}
+	return h, nil
+}
+
+// Reject overlapping paths even for missing destinations. A recursive COPY
+// could otherwise create its own child, or an overwrite erase its source.
+func (w *WebDAV) overlappingTrees(ctx context.Context, source, destination string) bool {
+	v, err := w.getVFS(ctx)
+	if err != nil {
+		return true
+	}
+	fold := v.Opt.CaseInsensitive || v.Fs().Features().CaseInsensitive
+	key := func(name string) string {
+		return operations.ToNormal(strings.TrimPrefix(path.Clean("/"+name), "/"), true, fold)
+	}
+	src, dst := key(source), key(destination)
+	return src == "" || dst == "" || strings.HasPrefix(src+"/", dst+"/") || strings.HasPrefix(dst+"/", src+"/")
 }
 
 // RemoveAll removes a file or a directory and its contents
@@ -645,6 +853,9 @@ func (w *WebDAV) Rename(ctx context.Context, oldName, newName string) (err error
 
 // Stat returns info about the file or directory
 func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err error) {
+	if node := propfindNode(ctx, name); node != nil {
+		return FileInfo{FileInfo: node, w: w}, nil
+	}
 	// defer log.Trace(name, "")("fi=%+v, err = %v", &fi, &err)
 	VFS, err := w.getVFS(ctx)
 	if err != nil {
@@ -654,14 +865,64 @@ func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err err
 	if err != nil {
 		return nil, err
 	}
+	if node, ok := fi.(vfs.Node); ok {
+		rememberPropfindNode(ctx, name, node)
+	}
 	return FileInfo{FileInfo: fi, w: w}, nil
 }
 
 // Handle represents an open file
 type Handle struct {
 	vfs.Handle
-	w   *WebDAV
-	ctx context.Context
+	w          *WebDAV
+	ctx        context.Context
+	copyReader *putBody
+	input      *putBody
+	stopCancel func() bool
+}
+
+// Read tracks COPY source failures for the corresponding destination handle.
+func (h Handle) Read(p []byte) (int, error) {
+	if h.copyReader != nil {
+		return h.copyReader.Read(p)
+	}
+	n, err := h.Handle.Read(p)
+	if err != nil && err != io.EOF {
+		if result, ok := h.ctx.Value(webdavRequestResultKey{}).(*webdavRequestResult); ok {
+			result.readMu.Lock()
+			result.readErr = err
+			result.readMu.Unlock()
+		}
+	}
+	return n, err
+}
+
+// Close rejects interrupted PUT and COPY input before allowing VFS publication.
+func (h Handle) Close() (err error) {
+	if h.stopCancel != nil {
+		defer func() {
+			// If cancellation closed the handle first, report the cause
+			// instead of the second close. Preserve any backend error.
+			if !h.stopCancel() && err == vfs.ECLOSED && h.ctx.Err() != nil {
+				err = h.ctx.Err()
+			}
+		}()
+	}
+	if body := h.input; body != nil {
+		reason := body.err
+		if reason == nil {
+			reason = h.ctx.Err()
+		}
+		if reason == nil && !body.complete {
+			reason = io.ErrUnexpectedEOF
+		}
+		if reason != nil {
+			if closer, ok := h.Handle.(interface{ CloseWithError(error) error }); ok {
+				return closer.CloseWithError(reason)
+			}
+		}
+	}
+	return h.Handle.Close()
 }
 
 // Readdir reads directory entries from the handle
@@ -672,6 +933,9 @@ func (h Handle) Readdir(count int) (fis []os.FileInfo, err error) {
 	}
 	// Wrap each FileInfo
 	for i := range fis {
+		if node, ok := fis[i].(vfs.Node); ok {
+			rememberPropfindNode(h.ctx, node.Path(), node)
+		}
 		fis[i] = FileInfo{FileInfo: fis[i], w: h.w}
 	}
 	return fis, nil

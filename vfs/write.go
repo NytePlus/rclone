@@ -84,14 +84,16 @@ func (fh *WriteFileHandle) openPending() (err error) {
 		// process would die, and if it were recovered without reporting then
 		// whoever is waiting on the result would wait forever.
 		defer func() {
-			// Close the pipeReader so the pipeWriter fails with ErrClosedPipe
-			_ = pipeReader.Close()
+			// Preserve early backend rejections for callers still writing the
+			// request body. io.Copy reports the write error before Close.
+			_ = pipeReader.CloseWithError(err)
 			fh.o = o
 			fh.result <- err
 		}()
 		defer vfscommon.RecoverPanic(fh.remote, &err)
-		// NB Rcat deals with Stats.Transferring, etc.
-		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), fh.remote, pipeReader, time.Now(), nil)
+		// Rcat closes its input before returning. Retain ownership of the
+		// pipe so that the first Close can include the actual upload error.
+		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), fh.remote, io.NopCloser(pipeReader), time.Now(), nil)
 		if err != nil {
 			fs.Errorf(fh.remote, "WriteFileHandle.New Rcat failed: %v", err)
 		}
@@ -253,6 +255,25 @@ func (fh *WriteFileHandle) Close() error {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	return fh.close()
+}
+
+// SetUploadSizeHint lets an opt-in backend budget a single streaming upload.
+// The context must remain a child of the upload context. Rcat and PutStream
+// retain their usual semantics, including reading to EOF and handling errors.
+func (fh *WriteFileHandle) SetUploadSizeHint(size int64) {
+	if size < 0 {
+		return
+	}
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if fh.opened || fh.closed {
+		return
+	}
+	if f, ok := fh.file.Fs().(interface {
+		WithUploadSizeHint(context.Context, string, int64) context.Context
+	}); ok {
+		fh.ctx = f.WithUploadSizeHint(fh.ctx, fh.remote, size)
+	}
 }
 
 // CloseWithError closes the file handle, abandoning the write.
