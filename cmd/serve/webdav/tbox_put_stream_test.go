@@ -48,8 +48,10 @@ func streamingDAV(t *testing.T, put func(context.Context, io.Reader) error) (*We
 
 func TestStreamingPutCancellationBeforeClose(t *testing.T) {
 	t.Run("cancel_before_close", func(t *testing.T) {
+		started := make(chan struct{})
 		done := make(chan struct{})
 		w, root := streamingDAV(t, func(_ context.Context, in io.Reader) error {
+			close(started)
 			defer close(done)
 			_, err := io.Copy(io.Discard, in)
 			return err
@@ -61,6 +63,11 @@ func TestStreamingPutCancellationBeforeClose(t *testing.T) {
 		require.NoError(t, err)
 		_, err = f.Write(make([]byte, body.expected))
 		require.NoError(t, err)
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("streaming upload did not start")
+		}
 		cancel()
 		select {
 		case <-done:
