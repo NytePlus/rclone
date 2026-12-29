@@ -10,14 +10,18 @@ package webdav
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/memory"
@@ -781,4 +785,780 @@ func testPathTraversal(t *testing.T, baseURL string) {
 		fstest.NewItem("served-root/inside.txt", "INSIDE", modTime),
 		fstest.NewItem("served-root/dir/inside-dir.txt", "INSIDE DIR", modTime),
 	}, []string{"served-root", "served-root/dir"}, fs.GetModifyWindow(ctx, outside))
+}
+
+func TestRejectOverlappingPaths(t *testing.T) {
+	for _, prefix := range []string{"", "/dav"} {
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(root+"/a/b", 0700))
+		require.NoError(t, os.WriteFile(root+"/a/b/item", []byte("keep"), 0600))
+		f, err := fs.NewFs(t.Context(), root)
+		require.NoError(t, err)
+		opt := Opt
+		opt.HTTP.ListenAddr = []string{testBindAddress}
+		opt.HTTP.BaseURL = prefix
+		vopt := vfscommon.Opt
+		vopt.CaseInsensitive = true
+		w, err := newWebDAV(t.Context(), f, &opt, &vopt, &proxy.Opt)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, w.Shutdown()) })
+		ctx, ci := fs.AddConfig(t.Context())
+		ci.NoUnicodeNormalization = true
+		require.False(t, w.overlappingTrees(ctx, "/é", "/e\u0301"))
+		for _, method := range []string{"COPY", "MOVE"} {
+			for _, pair := range [][2]string{{"/a/b/item", "/a/b/item"}, {"/a", "/a"}, {"/a/b", "/a"}, {"/a", "/a/b/c"}, {"/a", "/A"}, {"/é", "/e\u0301"}, {"/a", "/"}, {"/", "/a"}} {
+				req := httptest.NewRequest(method, "http://fixture"+pair[0], nil)
+				req.Header.Set("Destination", "http://fixture"+prefix+pair[1])
+				res := httptest.NewRecorder()
+				w.ServeHTTP(res, req)
+				require.Equal(t, http.StatusForbidden, res.Code, "%s %s %v", prefix, method, pair)
+				data, err := os.ReadFile(root + "/a/b/item")
+				require.NoError(t, err)
+				require.Equal(t, "keep", string(data))
+			}
+		}
+		req := httptest.NewRequest("COPY", "http://fixture/a/b/item", nil)
+		req.Header.Set("Destination", "http://fixture"+prefix+"/a/b/item2")
+		res := httptest.NewRecorder()
+		w.ServeHTTP(res, req)
+		require.Equal(t, http.StatusCreated, res.Code)
+		data, err := os.ReadFile(root + "/a/b/item2")
+		require.NoError(t, err)
+		require.Equal(t, "keep", string(data))
+	}
+}
+
+// x/net/webdav returns 405 for every destination Close error. A backend
+// duplicate is a resource conflict and must remain distinguishable from an
+// unrelated upload failure so Finder can present the collision to the user.
+func TestPutMapsBackendExistsToConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"duplicate", os.ErrExist, http.StatusConflict},
+		{"invalid success status", putHTTPError{http.StatusOK}, http.StatusMethodNotAllowed},
+		{"cloud forbidden", putHTTPError{http.StatusForbidden}, http.StatusForbidden},
+		{"cloud rate limited", putHTTPError{http.StatusTooManyRequests}, http.StatusTooManyRequests},
+		{"cloud unavailable", putHTTPError{http.StatusServiceUnavailable}, http.StatusServiceUnavailable},
+		{"local capacity", putHTTPError{http.StatusInsufficientStorage}, http.StatusInsufficientStorage},
+		{"wrapped status", fmt.Errorf("retained: %w", putHTTPError{http.StatusBadGateway}), http.StatusBadGateway},
+		{"other", errors.New("injected upload rejection"), http.StatusMethodNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			f, err := fs.NewFs(context.Background(), root)
+			require.NoError(t, err)
+			wrapped := &putErrorFs{Fs: f, err: tc.err}
+			opt := Opt
+			opt.HTTP.ListenAddr = []string{testBindAddress}
+			w, err := newWebDAV(context.Background(), wrapped, &opt, &vfscommon.Opt, &proxy.Opt)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, w.Shutdown()) }()
+
+			req := httptest.NewRequest("PUT", "http://fixture/collision", strings.NewReader("new"))
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			require.Equal(t, tc.want, out.Code)
+			require.Equal(t, int32(1), wrapped.calls.Load())
+			_, err = os.Stat(root + "/collision")
+			require.True(t, os.IsNotExist(err))
+		})
+	}
+}
+
+type putHTTPError struct{ status int }
+
+func (e putHTTPError) Error() string   { return http.StatusText(e.status) }
+func (e putHTTPError) HTTPStatus() int { return e.status }
+
+type putErrorFs struct {
+	fs.Fs
+	err   error
+	calls atomic.Int32
+}
+
+func (f *putErrorFs) Put(context.Context, io.Reader, fs.ObjectInfo, ...fs.OpenOption) (fs.Object, error) {
+	f.calls.Add(1)
+	return nil, f.err
+}
+
+func TestStreamingPutPreservesEarlyRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"quota", putHTTPError{507}, 507},
+		{"duplicate", os.ErrExist, 409},
+		{"opaque", errors.New("private error details"), 405},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, root := streamingDAV(t, func(context.Context, io.Reader) error { return tc.err })
+			req := httptest.NewRequest("PUT", "http://fixture/rejected", strings.NewReader(strings.Repeat("x", 2<<20)))
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			assert.Equal(t, tc.want, out.Code)
+			assert.NotContains(t, out.Body.String(), "private error details")
+			_, err := os.Stat(root + "/rejected")
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+func TestPutLengthFraming(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length int64
+		hint   string
+		want   int
+	}{
+		{"conflicting", 3, "4", 400},
+		{"standard", 3, "", 201},
+		{"sequential", -1, "3", 201},
+		{"unknown", -1, "", 201},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, root := streamingDAV(t, func(context.Context, io.Reader) error { return errors.New("unexpected stream") })
+			body := strings.NewReader("abc")
+			req := httptest.NewRequest(http.MethodPut, "http://fixture/item", body)
+			req.Header.Set("Expect", "100-continue")
+			req.ContentLength = tc.length
+			if tc.length < 0 {
+				req.TransferEncoding = []string{"chunked"}
+			}
+			if tc.hint != "" {
+				req.Header.Set("X-Expected-Entity-Length", tc.hint)
+			}
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			assert.Equal(t, tc.want, out.Code)
+			if tc.want >= 400 {
+				assert.Equal(t, 3, body.Len(), "an early rejection must not trigger 100 Continue")
+				_, err := os.Stat(root + "/item")
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			} else {
+				data, err := os.ReadFile(root + "/item")
+				require.NoError(t, err)
+				assert.Equal(t, "abc", string(data))
+			}
+		})
+	}
+}
+
+type fixtureSizeKey struct{ remote string }
+
+func TestStreamingPutSizeHint(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length int64
+		hint   string
+		want   int64
+	}{
+		{"known", 2 << 20, "", 2 << 20},
+		{"unknown", -1, "", -1},
+		{"chunked", -1, "2097152", 2 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := make(chan int64, 1)
+			w, _ := streamingDAV(t, func(ctx context.Context, in io.Reader) error {
+				size, ok := ctx.Value(fixtureSizeKey{"sized.bin"}).(int64)
+				if !ok {
+					size = -1
+				}
+				observed <- size
+				return errors.New("stop after observing the size")
+			})
+			req := httptest.NewRequest(http.MethodPut, "http://fixture/sized.bin", strings.NewReader(strings.Repeat("a", 2<<20)))
+			req.ContentLength = tc.length
+			if tc.length < 0 {
+				req.TransferEncoding = []string{"chunked"}
+			}
+			if tc.hint != "" {
+				req.Header.Set("X-Expected-Entity-Length", tc.hint)
+			}
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			require.GreaterOrEqual(t, out.Code, 400)
+			select {
+			case size := <-observed:
+				require.Equal(t, tc.want, size)
+			default:
+				t.Fatal("streaming backend was not reached")
+			}
+		})
+	}
+}
+
+func TestInvalidUploadLength(t *testing.T) {
+	w, _ := streamingDAV(t, func(context.Context, io.Reader) error { return errors.New("unexpected stream") })
+	for _, vs := range [][]string{{""}, {"-1"}, {"+6"}, {"bad"}, {"9223372036854775808"}, {"6", "6"}} {
+		body := strings.NewReader("prefix")
+		r := httptest.NewRequest("PUT", "http://fixture/item", body)
+		r.ContentLength = -1
+		for _, v := range vs {
+			r.Header.Add("X-Expected-Entity-Length", v)
+		}
+		out := httptest.NewRecorder()
+		w.ServeHTTP(out, r)
+		require.Equal(t, http.StatusBadRequest, out.Code)
+		require.Equal(t, 6, body.Len())
+	}
+}
+
+func TestLargeUploadSizeHint(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPut, "http://fixture/large.bin", nil)
+	req.ContentLength = -1
+	req.Header.Set("X-Expected-Entity-Length", "6310512927")
+	size, err := putExpectedLength(req)
+	require.NoError(t, err)
+	require.Equal(t, int64(6310512927), size)
+}
+
+func TestStreamingPutCancellation(t *testing.T) {
+	t.Run("during_write", func(t *testing.T) { testCancelledRequest(t, false) })
+	t.Run("after_body", func(t *testing.T) { testCancelledRequest(t, true) })
+}
+
+func testCancelledRequest(t *testing.T, drain bool) {
+	waiting := make(chan struct{})
+	result := make(chan error, 1)
+	w, root := streamingDAV(t, func(ctx context.Context, in io.Reader) error {
+		if drain {
+			if _, err := io.Copy(io.Discard, in); err != nil {
+				return err
+			}
+		}
+		close(waiting)
+		var err error
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-time.After(3 * time.Second):
+			err = errors.New("backend still running after client cancellation")
+		}
+		result <- err
+		return err
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Exceed the default read buffer so a stalled backend can block Write.
+	size := 2 << 20
+	if !drain {
+		size = 20 << 20
+	}
+	req := httptest.NewRequest(http.MethodPut, "http://fixture/pending", strings.NewReader(strings.Repeat("x", size))).WithContext(ctx)
+	out := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); w.ServeHTTP(out, req) }()
+	select {
+	case <-waiting:
+		cancel()
+	case <-time.After(10 * time.Second):
+		t.Fatal("upload did not reach the backend")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler did not finish")
+	}
+	require.ErrorIs(t, <-result, context.Canceled)
+	require.GreaterOrEqual(t, out.Code, 400)
+	_, err := os.Stat(root + "/pending")
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A failed request body must not turn an incomplete replacement into a commit.
+func TestPutRejectsIncompleteBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+		body func() io.Reader
+	}{
+		{"short", 8, func() io.Reader { return strings.NewReader("part") }},
+		{"long", 2, func() io.Reader { return strings.NewReader("part") }},
+		{"unknown_length_error", -1, func() io.Reader { return io.MultiReader(strings.NewReader("part"), failedDAVBody{}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, root := newPutTarget(t)
+			for _, name := range []string{"target", "missing"} {
+				req := httptest.NewRequest("PUT", "http://fixture/"+name, tc.body())
+				req.ContentLength = tc.size
+				out := httptest.NewRecorder()
+				w.ServeHTTP(out, req)
+				require.GreaterOrEqual(t, out.Code, 400)
+				b, err := os.ReadFile(root + "/target")
+				require.NoError(t, err)
+				require.Equal(t, "original", string(b))
+				_, err = os.Stat(root + "/missing")
+				require.True(t, os.IsNotExist(err))
+			}
+		})
+	}
+}
+
+type failedDAVBody struct{}
+
+func (failedDAVBody) Read([]byte) (int, error) { return 0, errors.New("injected request body failure") }
+
+func TestPutAcceptsCompleteBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		size       int64
+	}{{"empty", "", 0}, {"known", "complete", 8}, {"unknown", "complete", -1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, root := newPutTarget(t)
+			req := httptest.NewRequest("PUT", "http://fixture/target", strings.NewReader(tc.body))
+			req.ContentLength = tc.size
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			require.Equal(t, 201, out.Code)
+			b, err := os.ReadFile(root + "/target")
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(b))
+		})
+	}
+}
+
+func TestCopySourceFailureRejectsPartialFile(t *testing.T) {
+	for _, short := range []bool{false, true} {
+		t.Run(fmt.Sprint(short), func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(root+"/source", []byte("replacement"), 0600))
+			require.NoError(t, os.WriteFile(root+"/target", []byte("original"), 0600))
+			f, err := fs.NewFs(context.Background(), root)
+			require.NoError(t, err)
+			wrapped := &copyFaultFs{Fs: f, short: short}
+			opt := Opt
+			opt.HTTP.ListenAddr = []string{testBindAddress}
+			opt.HTTP.BaseURL = "/prefix"
+			w, err := newWebDAV(context.Background(), wrapped, &opt, &vfscommon.Opt, &proxy.Opt)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, w.Shutdown()) }()
+			for _, target := range []string{"target", "missing"} {
+				req := httptest.NewRequest("COPY", "http://fixture/source", nil)
+				req.Header.Set("Destination", "http://fixture/prefix/"+target)
+				out := httptest.NewRecorder()
+				w.ServeHTTP(out, req)
+				require.Positive(t, wrapped.opens.Load())
+				require.GreaterOrEqual(t, out.Code, 400)
+				_, err := os.Stat(root + "/" + target)
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
+type copyFaultFs struct {
+	fs.Fs
+	short bool
+	opens atomic.Int32
+}
+
+func (f *copyFaultFs) wrap(o fs.Object) fs.Object {
+	if o.Remote() == "source" {
+		return &copyFaultObject{Object: o, short: f.short, owner: f}
+	}
+	return o
+}
+func (f *copyFaultFs) NewObject(ctx context.Context, name string) (fs.Object, error) {
+	o, e := f.Fs.NewObject(ctx, name)
+	if e != nil {
+		return nil, e
+	}
+	return f.wrap(o), nil
+}
+func (f *copyFaultFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	entries, e := f.Fs.List(ctx, dir)
+	for i, x := range entries {
+		if o, ok := x.(fs.Object); ok {
+			entries[i] = f.wrap(o)
+		}
+	}
+	return entries, e
+}
+
+type copyFaultObject struct {
+	fs.Object
+	short bool
+	owner *copyFaultFs
+}
+
+func (o *copyFaultObject) Open(context.Context, ...fs.OpenOption) (io.ReadCloser, error) {
+	o.owner.opens.Add(1)
+	if o.short {
+		return io.NopCloser(strings.NewReader("part")), nil
+	}
+	return io.NopCloser(io.MultiReader(strings.NewReader("part"), failedDAVBody{})), nil
+}
+
+func newPutTarget(t *testing.T) (*WebDAV, string) {
+	t.Helper()
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(root+"/target", []byte("original"), 0600))
+	f, err := fs.NewFs(context.Background(), root)
+	require.NoError(t, err)
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{testBindAddress}
+	w, err := newWebDAV(context.Background(), f, &opt, &vfscommon.Opt, &proxy.Opt)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, w.Shutdown()) })
+	return w, root
+}
+
+func TestCopyPreDeletesTarget(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		t.Run(fmt.Sprint(reject), func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(root+"/source", []byte("replacement"), 0600))
+			require.NoError(t, os.WriteFile(root+"/target", []byte("original"), 0600))
+			f, err := fs.NewFs(context.Background(), root)
+			require.NoError(t, err)
+			wrapped := &copyCheckingFs{Fs: f, root: root, reject: reject}
+			opt := Opt
+			opt.HTTP.ListenAddr = []string{testBindAddress}
+			w, err := newWebDAV(context.Background(), wrapped, &opt, &vfscommon.Opt, &proxy.Opt)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, w.Shutdown()) }()
+			request := func(overwrite string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest("COPY", "http://fixture/source", nil)
+				r.Header.Set("Destination", "http://fixture/target")
+				if overwrite != "" {
+					r.Header.Set("Overwrite", overwrite)
+				}
+				out := httptest.NewRecorder()
+				w.ServeHTTP(out, r)
+				return out
+			}
+			require.Equal(t, 412, request("F").Code)
+			require.Zero(t, wrapped.calls)
+			require.FileExists(t, root+"/target")
+			out := request("")
+			require.Positive(t, wrapped.calls)
+			require.True(t, wrapped.targetMissing, "expected deletion before backend upload")
+			b, err := os.ReadFile(root + "/target")
+			if reject {
+				require.GreaterOrEqual(t, out.Code, 400)
+				require.ErrorIs(t, err, os.ErrNotExist)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 204, out.Code)
+				require.Equal(t, "replacement", string(b))
+			}
+			b, err = os.ReadFile(root + "/source")
+			require.NoError(t, err)
+			require.Equal(t, "replacement", string(b))
+		})
+	}
+}
+
+type copyCheckingFs struct {
+	fs.Fs
+	root          string
+	reject        bool
+	calls         int
+	targetMissing bool
+}
+
+func (f *copyCheckingFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, opts ...fs.OpenOption) (fs.Object, error) {
+	f.calls++
+	_, err := os.Stat(f.root + "/target")
+	f.targetMissing = os.IsNotExist(err)
+	if f.reject {
+		return nil, errors.New("injected upload rejection")
+	}
+	return f.Fs.Put(ctx, in, src, opts...)
+}
+
+func TestCopyDirectoryBoundaries(t *testing.T) {
+	for _, kind := range []string{"new-tree", "file-to-dir", "dir-to-file", "dir-to-dir"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(root+"/tree/nested", 0700))
+			require.NoError(t, os.MkdirAll(root+"/target-dir", 0700))
+			for name, content := range map[string]string{"tree/nested/file": "content", "tree/empty": "", "file": "source", "target-file": "old-file", "target-dir/child": "old-child"} {
+				require.NoError(t, os.WriteFile(root+"/"+name, []byte(content), 0600))
+			}
+			f, err := fs.NewFs(context.Background(), root)
+			require.NoError(t, err)
+			opt := Opt
+			opt.HTTP.ListenAddr = []string{testBindAddress}
+			w, err := newWebDAV(context.Background(), f, &opt, &vfscommon.Opt, &proxy.Opt)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, w.Shutdown()) }()
+			source, target := "tree", "new-tree"
+			switch kind {
+			case "file-to-dir":
+				source, target = "file", "target-dir"
+			case "dir-to-file":
+				target = "target-file"
+			case "dir-to-dir":
+				target = "target-dir"
+			}
+			req := httptest.NewRequest("COPY", "http://fixture/"+source, nil)
+			req.Header.Set("Destination", "http://fixture/"+target)
+			req.Header.Set("Overwrite", "T")
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			wantFiles := map[string]string{"tree/nested/file": "content", "tree/empty": "", "file": "source", "target-file": "old-file"}
+			if kind == "new-tree" {
+				require.Equal(t, 201, out.Code)
+			} else {
+				require.Equal(t, 204, out.Code)
+			}
+			if target != "target-dir" {
+				wantFiles["target-dir/child"] = "old-child"
+			}
+			if kind == "file-to-dir" {
+				wantFiles[target] = "source"
+			} else {
+				delete(wantFiles, target)
+				wantFiles[target+"/nested/file"] = "content"
+				wantFiles[target+"/empty"] = ""
+				if kind == "dir-to-dir" {
+					_, err := os.Stat(root + "/target-dir/child")
+					require.ErrorIs(t, err, os.ErrNotExist)
+				}
+			}
+			for name, want := range wantFiles {
+				b, e := os.ReadFile(root + "/" + name)
+				require.NoError(t, e)
+				require.Equal(t, want, string(b))
+			}
+		})
+	}
+}
+
+// streamFixture overrides only the streaming path. Small uploads use Put and
+// cannot expose an error returned while x/net/webdav is still writing a pipe.
+type streamFixture struct {
+	fs.Fs
+	features fs.Features
+}
+
+func (f *streamFixture) Features() *fs.Features { return &f.features }
+
+func streamingDAV(t *testing.T, put func(context.Context, io.Reader) error) (*WebDAV, string) {
+	t.Helper()
+	root := t.TempDir()
+	base, err := fs.NewFs(context.Background(), root)
+	require.NoError(t, err)
+	fixture := &streamFixture{Fs: base, features: *base.Features()}
+	fixture.features.PutStream = func(ctx context.Context, in io.Reader, _ fs.ObjectInfo, _ ...fs.OpenOption) (fs.Object, error) {
+		return nil, put(ctx, in)
+	}
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{testBindAddress}
+	w, err := newWebDAV(context.Background(), fixture, &opt, &vfscommon.Opt, &proxy.Opt)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, w.Shutdown()) })
+	return w, root
+}
+
+func TestStreamingPutCancellationBeforeClose(t *testing.T) {
+	t.Run("cancel_before_close", func(t *testing.T) {
+		started := make(chan struct{})
+		done := make(chan struct{})
+		w, root := streamingDAV(t, func(_ context.Context, in io.Reader) error {
+			close(started)
+			defer close(done)
+			_, err := io.Copy(io.Discard, in)
+			return err
+		})
+		body := &transferBody{expected: 2 << 20, err: io.EOF}
+		ctx, cancel := context.WithCancel(context.WithValue(t.Context(), webdavRequestResultKey{}, &webdavRequestResult{method: "PUT", input: body}))
+		defer cancel()
+		f, err := w.OpenFile(ctx, "/cancel-first", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+		require.NoError(t, err)
+		_, err = f.Write(make([]byte, body.expected))
+		require.NoError(t, err)
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("streaming upload did not start")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancellation did not close the upload pipe")
+		}
+		require.ErrorIs(t, f.Close(), context.Canceled)
+		require.NoFileExists(t, root+"/cancel-first")
+	})
+}
+
+func (f *streamFixture) WithUploadSizeHint(ctx context.Context, remote string, n int64) context.Context {
+	return context.WithValue(ctx, fixtureSizeKey{remote}, n)
+}
+
+// WebDAVFS can close a cancelled sequential write with a clean chunked EOF.
+// The expected length is the only indication that a prefix is incomplete.
+func TestWebDAVFSSequentialPut(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		lengths       []string
+		contentLength int64
+		body          string
+		ok            bool
+	}{
+		{"short", []string{"6310512927"}, -1, "prefix", false},
+		{"no_bytes", []string{"100"}, -1, "", false},
+		{"excess", []string{"3"}, -1, "prefix", false},
+		{"invalid", []string{"bad"}, -1, "prefix", false},
+		{"negative", []string{"-1"}, -1, "prefix", false},
+		{"plus", []string{"+6"}, -1, "prefix", false},
+		{"empty", []string{""}, -1, "prefix", false},
+		{"overflow", []string{"9223372036854775808"}, -1, "prefix", false},
+		{"ambiguous", []string{"6", "6"}, -1, "prefix", false},
+		{"conflict", []string{"7"}, 6, "prefix", false},
+		{"both", []string{"6"}, 6, "prefix", true},
+		{"zero", []string{"0"}, -1, "", true},
+		{"exact", []string{"6"}, -1, "prefix", true},
+		{"no_hint", nil, -1, "prefix", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, root := streamingDAV(t, func(context.Context, io.Reader) error { return errors.New("unexpected stream") })
+			require.NoError(t, os.WriteFile(root+"/keep", []byte("original contents"), 0600))
+			for _, name := range []string{"keep", "new"} {
+				req := httptest.NewRequest(http.MethodPut, "http://fixture/"+name, strings.NewReader(tc.body))
+				req.ContentLength = tc.contentLength
+				if tc.contentLength < 0 {
+					req.TransferEncoding = []string{"chunked"}
+				}
+				for _, v := range tc.lengths {
+					req.Header.Add("X-Expected-Entity-Length", v)
+				}
+				out := httptest.NewRecorder()
+				w.ServeHTTP(out, req)
+				data, err := os.ReadFile(root + "/" + name)
+				if tc.ok {
+					require.Equal(t, http.StatusCreated, out.Code)
+					require.NoError(t, err)
+					require.Equal(t, tc.body, string(data))
+				} else {
+					require.Equal(t, http.StatusBadRequest, out.Code)
+					if name == "keep" {
+						require.NoError(t, err)
+						require.Equal(t, "original contents", string(data))
+						head := httptest.NewRecorder()
+						w.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "http://fixture/keep", nil))
+						require.Equal(t, "17", head.Header().Get("Content-Length"))
+						del := httptest.NewRecorder()
+						w.ServeHTTP(del, httptest.NewRequest(http.MethodDelete, "http://fixture/keep", nil))
+						require.Equal(t, http.StatusNoContent, del.Code)
+					} else {
+						require.ErrorIs(t, err, os.ErrNotExist)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestWebDAVFSStreamingAbort(t *testing.T) {
+	type outcome struct {
+		hint int64
+		err  error
+	}
+	result := make(chan outcome, 1)
+	w, _ := streamingDAV(t, func(ctx context.Context, in io.Reader) error {
+		n, _ := ctx.Value(fixtureSizeKey{"large.bin"}).(int64)
+		_, err := io.Copy(io.Discard, in)
+		result <- outcome{n, err}
+		return errors.New("end of test")
+	})
+	// Exceed the default read buffer so PutStream starts before the short EOF.
+	req := httptest.NewRequest(http.MethodPut, "http://fixture/large.bin", strings.NewReader(strings.Repeat("x", 20<<20)))
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	req.Header.Set("X-Expected-Entity-Length", "6310512927")
+	out := httptest.NewRecorder()
+	w.ServeHTTP(out, req)
+	require.Equal(t, http.StatusBadRequest, out.Code)
+	select {
+	case got := <-result:
+		require.Equal(t, int64(6310512927), got.hint)
+		require.Error(t, got.err)
+	default:
+		t.Fatal("stream was not aborted at the backend")
+	}
+}
+
+func TestMoveOverwritePreDeletesTarget(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		name := "success"
+		if reject {
+			name = "reject"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(root+"/source", []byte("new"), 0600))
+			require.NoError(t, os.WriteFile(root+"/target", []byte("old"), 0600))
+			f, err := fs.NewFs(context.Background(), root)
+			require.NoError(t, err)
+			move := f.Features().Move
+			calls := 0
+			f.Features().Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+				calls++
+				_, err := os.Stat(root + "/target")
+				if !os.IsNotExist(err) {
+					return nil, errors.New("target still exists before backend move")
+				}
+				if reject {
+					return nil, errors.New("move rejected")
+				}
+				return move(ctx, src, remote)
+			}
+			opt := Opt
+			opt.HTTP.ListenAddr = []string{testBindAddress}
+			w, err := newWebDAV(context.Background(), f, &opt, &vfscommon.Opt, &proxy.Opt)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, w.Shutdown()) }()
+			req := httptest.NewRequest("MOVE", "http://fixture/source", nil)
+			req.Header.Set("Destination", "http://fixture/target")
+			req.Header.Set("Overwrite", "F")
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			require.Equal(t, 412, out.Code)
+			require.Zero(t, calls)
+			require.FileExists(t, root+"/target")
+			req = httptest.NewRequest("MOVE", "http://fixture/source", nil)
+			req.Header.Set("Destination", "http://fixture/target")
+			out = httptest.NewRecorder()
+			w.ServeHTTP(out, req)
+			require.Equal(t, 1, calls)
+			b, err := os.ReadFile(root + "/target")
+			if reject {
+				require.Equal(t, 403, out.Code)
+				require.ErrorIs(t, err, os.ErrNotExist)
+				b, err = os.ReadFile(root + "/source")
+				require.NoError(t, err)
+				require.Equal(t, "new", string(b))
+			} else {
+				require.Equal(t, 204, out.Code)
+				require.NoError(t, err)
+				require.Equal(t, "new", string(b))
+				_, err = os.Stat(root + "/source")
+				require.True(t, os.IsNotExist(err))
+			}
+		})
+	}
+}
+
+func TestPutWithoutSizeHinter(t *testing.T) {
+	root := t.TempDir()
+	f, err := fs.NewFs(t.Context(), root)
+	require.NoError(t, err)
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{testBindAddress}
+	w, err := newWebDAV(t.Context(), f, &opt, &vfscommon.Opt, &proxy.Opt)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, w.Shutdown()) }()
+	req := httptest.NewRequest("PUT", "http://fixture/item", strings.NewReader("abc"))
+	req.Header.Set("X-Expected-Entity-Length", "invalid")
+	out := httptest.NewRecorder()
+	w.ServeHTTP(out, req)
+	require.Equal(t, http.StatusCreated, out.Code)
 }
