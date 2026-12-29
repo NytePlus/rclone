@@ -31,7 +31,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"testing/iotest"
 	"time"
 
 	_ "github.com/rclone/rclone/backend/all" // import all backends
@@ -2448,7 +2447,7 @@ func TestRcatInputFailurePreservesDestination(t *testing.T) {
 	}
 	for _, inputErr := range []error{errors.New("source interrupted"), io.ErrUnexpectedEOF} {
 		for _, name := range []string{"target", "missing"} {
-			_, err = operations.Rcat(ctx, f, name, io.NopCloser(io.MultiReader(strings.NewReader("prefix"), iotest.ErrReader(inputErr))), time.Now(), nil)
+			_, err = operations.Rcat(ctx, f, name, io.NopCloser(io.MultiReader(strings.NewReader("prefix"), readers.ErrorReader{Err: inputErr})), time.Now(), nil)
 			require.ErrorIs(t, err, inputErr)
 			require.Zero(t, calls)
 			b, readErr := os.ReadFile(root + "/target")
